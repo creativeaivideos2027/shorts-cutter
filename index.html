@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shorts Cutter</title>
+<style>
+:root{color-scheme:light;--bg:#eef1fb;--card:#fff;--ink:#17163a;--mut:#56557a;--acc:#4b2fd6;--on:#fff;--mark:#ffd43b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121130;--card:#1d1b45;--ink:#f1f0ff;--mut:#b7b5dc;--acc:#a996ff;--on:#17163a}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:20px}
+h1{font-size:2rem;line-height:1.15;margin:.2em 0}
+p{color:var(--mut)}
+label{display:block;margin:12px 0 4px;font-weight:600}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid var(--mut);background:var(--card);color:var(--ink)}
+button{background:var(--acc);color:var(--on);border:0;font-weight:700;margin-top:12px}
+button:disabled{opacity:.5}
+article{background:var(--card);padding:16px;border-radius:12px;margin-top:16px}
+.score{background:var(--mark);color:#17163a;font-weight:800;padding:2px 10px;border-radius:6px}
+canvas{display:none;width:220px;max-width:100%;margin:16px auto;border-radius:12px;background:#000}
+a{color:var(--acc);font-weight:700}
+#status{font-weight:600;color:var(--ink)}
+</style>
+</head>
+<body>
+<main>
+<h1>Turn one long video into Shorts</h1>
+<p>Your video stays on this device. The first run downloads a free speech model, so use Wi-Fi. Start with a video under 10 minutes.</p>
+<label for="file">Your video</label><input type="file" id="file" accept="video/*">
+<label for="link">Or paste a direct video link</label><input type="url" id="link" placeholder="https://example.com/video.mp4">
+<label for="q">Or find a free-to-use video</label><input type="search" id="q" placeholder="Name or description, for example: tiger in forest">
+<button type="button" id="find">Search free videos</button>
+<div id="results"></div>
+<label for="lang">Language spoken</label>
+<select id="lang"><option value="english">English</option><option value="hindi">Hindi / Hinglish</option><option value="urdu">Urdu</option><option value="punjabi">Punjabi</option></select>
+<label for="len">Short length</label>
+<select id="len"><option value="20">About 20 seconds</option><option value="35" selected>About 35 seconds</option><option value="50">About 50 seconds</option></select>
+<label for="fit">Vertical layout</label>
+<select id="fit"><option value="fit">Show the whole picture</option><option value="fill">Fill the screen (crops the sides)</option></select>
+<button id="go">Make my Shorts</button>
+<p id="status" role="status"></p>
+<canvas id="cv" width="720" height="1280"></canvas>
+<div id="out"></div>
+<video id="player" playsinline style="position:fixed;width:2px;height:2px;opacity:0;bottom:0"></video>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const player=$('player'),cv=$('cv'),g=cv.getContext('2d');
+let asr,audioCtx,dest,busy=false,url;
+
+const HOOK=['how','why','what','secret','never','stop','mistake','truth','nobody','best','worst','first','imagine','क्यों','कैसे','क्या','कभी','गलती','सच','राज','पहली','सबसे','kyun','kaise','kya','galti','sach','کیوں','کیسے','ਕਿਉਂ','ਕਿਵੇਂ'];
+const FEEL=['amazing','shocking','love','hate','crazy','free','money','success','fail','danger','surprising','incredible','पैसा','पैसे','कमाल','खतरनाक','प्यार','सफलता','मुफ्त','paisa','kamaal'];
+const WEAK=['and','so','but','because','also','then','और','तो','लेकिन','क्योंकि','aur','toh','lekin'];
+const words=t=>t.toLowerCase().match(/[\p{L}\p{M}\p{N}']+/gu)||[];
+
+function rate(segs){
+  const text=segs.map(s=>s.text).join(' '),w=words(text),first=words(segs[0].text);
+  const dur=segs.at(-1).end-segs[0].start;
+  let score=35;const why=[];
+  const add=(n,r)=>{score+=n;why.push(r)};
+  if(first.some(x=>HOOK.includes(x)))add(18,'opens with a hook word');
+  if(/[?？]/.test(text))add(10,'asks a question');
+  if(/\p{N}/u.test(text))add(6,'uses a number');
+  const feel=w.filter(x=>FEEL.includes(x)).length;
+  if(feel)add(Math.min(15,feel*5),'has emotional words');
+  if(w.some(x=>['you','your','आप','तुम','aap','tum'].includes(x)))add(8,'speaks to the viewer');
+  if(w.length/dur>2.2)add(8,'fast pace');
+  if(w.length/dur<1.2)add(-12,'slow or many pauses');
+  if(WEAK.includes(first[0]))add(-14,'starts mid-thought');
+  if(/[.!?।۔]$/.test(text.trim()))add(6,'ends on a full sentence');
+  return{score:Math.max(1,Math.min(99,score)),why,text,segs,start:segs[0].start,end:segs.at(-1).end};
+}
+
+function pick(segs,target){
+  const all=[];
+  for(let i=0;i<segs.length;i++){
+    let j=i;
+    while(j<segs.length-1&&segs[j].end-segs[i].start<target)j++;
+    while(j<segs.length-1&&!/[.!?।۔]$/.test(segs[j].text)&&segs[j+1].end-segs[i].start<=60)j++;
+    const part=segs.slice(i,j+1),d=part.at(-1).end-part[0].start;
+    if(d>=Math.min(10,target)&&d<=65)all.push(rate(part));
+  }
+  const best=[];
+  for(const c of all.sort((a,b)=>b.score-a.score)){
+    if(best.every(b=>c.end<=b.start||c.start>=b.end))best.push(c);
+    if(best.length===5)break;
+  }
+  return best;
+}
+
+async function transcribe(file,lang){
+  $('status').textContent='Reading the sound from your video…';
+  const buf=await new AudioContext({sampleRate:16000}).decodeAudioData(await file.arrayBuffer());
+  const mono=new Float32Array(buf.length);
+  for(let c=0;c<buf.numberOfChannels;c++){const d=buf.getChannelData(c);for(let i=0;i<d.length;i++)mono[i]+=d[i]/buf.numberOfChannels}
+  if(!asr){
+    $('status').textContent='Downloading the speech model (first time only takes longest)…';
+    const {pipeline}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2');
+    asr=await pipeline('automatic-speech-recognition','Xenova/whisper-base',{dtype:'q8'});
+  }
+  const segs=[],step=16000*30;
+  for(let at=0;at<mono.length;at+=step){
+    $('status').textContent=`Listening to your video: ${Math.round(at/mono.length*100)}%. Keep this screen open.`;
+    const r=await asr(mono.subarray(at,at+step),{language:lang,task:'transcribe',return_timestamps:true});
+    const off=at/16000,max=Math.min(30,(mono.length-at)/16000);
+    for(const c of r.chunks||[]){
+      const [a,b]=c.timestamp,text=c.text.trim();
+      if(text)segs.push({start:off+a,end:off+Math.min(b??max,max),text});
+    }
+  }
+  return segs;
+}
+
+function titles(c){
+  const line=c.text.split(/(?<=[.!?।۔])\s/)[0].split(' ').slice(0,9).join(' ').replace(/[.,!।۔]+$/,'');
+  return [line,`${line} 🤯`,`Watch this: ${line} #Shorts`];
+}
+
+function caption(t){
+  const s=current.segs.find(x=>t>=x.start&&t<x.end);if(!s)return;
+  const w=s.text.split(/\s+/),n=Math.ceil(w.length/4);
+  const i=Math.min(n-1,Math.floor((t-s.start)/(s.end-s.start)*n));
+  const line=w.slice(i*4,i*4+4).join(' ');
+  g.font='800 54px system-ui,sans-serif';g.textAlign='center';g.lineWidth=12;g.lineJoin='round';
+  g.strokeStyle='#000';g.fillStyle='#ffd43b';
+  g.strokeText(line,360,1030,680);g.fillText(line,360,1030,680);
+}
+
+let current;
+function draw(){
+  const vw=player.videoWidth,vh=player.videoHeight;
+  g.fillStyle='#000';g.fillRect(0,0,720,1280);
+  const k=($('fit').value==='fill'?Math.max:Math.min)(720/vw,1280/vh);
+  g.drawImage(player,(720-vw*k)/2,(1280-vh*k)/2,vw*k,vh*k);
+  caption(player.currentTime);
+}
+
+async function record(c){
+  current=c;
+  if(!dest){dest=audioCtx.createMediaStreamDestination();audioCtx.createMediaElementSource(player).connect(dest)}
+  await audioCtx.resume();
+  await new Promise(r=>{player.onseeked=r;player.currentTime=c.start});
+  cv.style.display='block';draw();
+  const stream=cv.captureStream(30);
+  dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));
+  const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm;codecs=vp8,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:5e6}),parts=[];
+  rec.ondataavailable=e=>parts.push(e.data);
+  const done=new Promise(r=>rec.onstop=r);
+  await player.play();rec.start();
+  await new Promise(r=>{const loop=()=>{if(player.currentTime>=c.end||player.ended)return r();draw();requestAnimationFrame(loop)};loop()});
+  player.pause();rec.stop();await done;
+  return new Blob(parts,{type:type.split(';')[0]});
+}
+
+$('find').onclick=async()=>{
+  const q=$('q').value.trim(),box=$('results');
+  if(!q)return;
+  box.textContent='Searching…';
+  try{
+    const r=await fetch('https://commons.wikimedia.org/w/api.php?'+new URLSearchParams({action:'query',format:'json',origin:'*',generator:'search',gsrsearch:'filetype:video '+q,gsrnamespace:6,gsrlimit:8,prop:'videoinfo',viprop:'url|derivatives|extmetadata'}));
+    const pages=Object.values((await r.json()).query?.pages||{}).sort((a,b)=>a.index-b.index);
+    box.textContent=pages.length?'':'No free videos found. Try fewer words, in English.';
+    for(const p of pages){
+      const v=p.videoinfo?.[0];if(!v)continue;
+      const small=(v.derivatives||[]).filter(d=>d.height>=360&&d.height<=720&&d.type?.includes('webm')).sort((a,b)=>b.height-a.height)[0];
+      const card=document.createElement('article');
+      const name=document.createElement('a');name.href=v.descriptionurl;name.target='_blank';name.textContent=p.title.replace('File:','');
+      const info=document.createElement('p');info.textContent='Licence: '+(v.extmetadata?.LicenseShortName?.value||'check the video page')+'. Open the name to see whom to credit.';
+      const use=document.createElement('button');use.textContent='Use this video';
+      use.onclick=()=>{$('link').value=small?.src||v.url;$('file').value='';$('status').textContent='Video selected. Tap "Make my Shorts".';$('go').scrollIntoView()};
+      card.append(name,info,use);box.append(card);
+    }
+  }catch(e){box.textContent='Search failed ('+e.message+'). Open this app from your GitHub Pages link in Chrome, not from a chat preview or the downloaded file.'}
+};
+
+$('go').onclick=async()=>{
+  let file=$('file').files[0];
+  const link=$('link').value.trim();
+  if(!file&&!link){$('status').textContent='Choose a video or paste a link first.';return}
+  if(busy)return;busy=true;$('go').disabled=true;$('out').textContent='';
+  try{
+    audioCtx??=new AudioContext();audioCtx.resume();
+    player.play().catch(()=>{});
+    if(!file){
+      $('status').textContent='Getting the video from your link…';
+      const res=await fetch(link).catch(()=>null);
+      if(!res?.ok||/text\/html/.test(res.headers.get('content-type')))throw new Error('This link does not let the app read the video. Download the video, then choose the file');
+      file=await res.blob();
+    }
+    if(url)URL.revokeObjectURL(url);
+    player.src=url=URL.createObjectURL(file);
+    player.play().then(()=>player.pause()).catch(()=>{});
+    navigator.wakeLock?.request('screen').catch(()=>{});
+    const best=pick(await transcribe(file,$('lang').value),+$('len').value);
+    if(!best.length){$('status').textContent='Not enough clear speech found. Try a longer video with clearer sound.';return}
+    for(const [i,c] of best.entries()){
+      $('status').textContent=`Making Short ${i+1} of ${best.length}. Keep this screen open.`;
+      const blob=await record(c);
+      const card=document.createElement('article');
+      const add=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;card.append(e);return e};
+      add('span',`Score ${c.score}`).className='score';
+      add('p',c.why.join(', ')||'clear speech');
+      const v=add('video','');v.controls=true;v.playsInline=true;v.src=URL.createObjectURL(blob);v.style.width='100%';v.style.maxHeight='420px';
+      add('p','Title ideas: '+titles(c).join('  |  '));
+      const a=add('a','Download this Short');a.href=v.src;a.download=`short-${i+1}.${blob.type.includes('mp4')?'mp4':'webm'}`;
+      $('out').append(card);
+    }
+    $('status').textContent='Done. Watch each Short before you upload it.';
+  }catch(e){
+    console.error(e);
+    $('status').textContent='Something went wrong: '+e.message+'. Try Chrome, a shorter MP4 video and a good internet connection.';
+  }finally{busy=false;$('go').disabled=false;cv.style.display='none'}
+};
+</script>
+</body>
+</html>
